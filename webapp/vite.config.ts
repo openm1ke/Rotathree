@@ -1,5 +1,6 @@
 import { configDefaults, defineConfig, type Plugin } from 'vitest/config';
 import react from '@vitejs/plugin-react';
+import { version as siteVersion } from './package.json';
 import { cpSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 
 const BRIDGE = 'https://bridge.playgama.com/v2/stable/playgama-bridge.js';
@@ -42,7 +43,10 @@ export default defineConfig(({ mode }) => {
     // Relative base so the built app works when published under a sub-path
     // without needing to know that path at build time.
     base: './',
-    plugins: [react(), ...(playgama ? [playgamaBuild()] : []), {
+    plugins: [react(), playgama ? playgamaBuild() : {
+      name: 'site-version',
+      transformIndexHtml: () => [{ tag: 'meta', attrs: { name: 'version', content: siteVersion } }],
+    }, {
       name: 'release-credits',
       closeBundle() {
         mkdirSync(`${outDir}/licenses`, { recursive: true });
@@ -64,7 +68,7 @@ export default defineConfig(({ mode }) => {
     }],
     // three.js, for Cube, is a chunk of its own, loaded when Cube is played.
     build: { outDir, chunkSizeWarningLimit: 600 },
-    define: { __BUILD_VERSION__: JSON.stringify(BUILD_VERSION) },
+    define: { __BUILD_VERSION__: JSON.stringify(playgama ? BUILD_VERSION : siteVersion) },
     server: { port: 5183, strictPort: true },
     test: {
       environment: 'jsdom',
