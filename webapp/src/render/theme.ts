@@ -54,7 +54,7 @@ export function toneOf(hex: string): BlockTones {
 
 /** How a block is drawn. The game is the same in every one — blocks of a
  * colour match — only their look changes. */
-export type BlockSkin = 'classic' | 'retro' | 'colourDice';
+export type BlockSkin = 'classic' | 'retro' | 'colourDice' | 'soft' | 'candy' | 'gem';
 
 /** The skins there are, in the order the settings offer them, with their
  * names. */
@@ -62,6 +62,9 @@ export const BLOCK_SKINS: readonly { id: BlockSkin; title: string }[] = [
   { id: 'classic', title: 'Классика' },
   { id: 'retro', title: 'Ретро' },
   { id: 'colourDice', title: 'Цветные кости' },
+  { id: 'soft', title: 'Мягкий угол' },
+  { id: 'candy', title: 'Леденцы' },
+  { id: 'gem', title: 'Самоцветы' },
 ];
 
 /** A stored skin, or the classic for anything else (or one no longer offered). */

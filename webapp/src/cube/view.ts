@@ -13,7 +13,7 @@ import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js';
 import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js';
 import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
-import { luminance } from '../render/blockLook';
+import { blockGLSL, LANDING_OPACITY, luminance, styles } from '../render/blockLook';
 import { currentSkin, paletteRevision, paletteTones } from '../render/theme';
 import {
   SIDES,
@@ -63,9 +63,7 @@ export type Steering = 'top' | 'front' | 'back';
 interface Tone {
   base: THREE.Color;
   light: THREE.Color;
-  dark: THREE.Color;
-  /** The pips on its faces, as the colour dice have them; 0 for none. */
-  pips: number;
+  slot: number;
   /** 1 for dark pips, on a block too light for white ones. */
   darkPips: number;
 }
@@ -183,44 +181,32 @@ function quarterTurned(axis: THREE.Vector3, quarters: number, base: THREE.Quater
   return q.setFromRotationMatrix(m);
 }
 
-// The game's block in 3D: a cube with rounded edges. Seen face on it is the
-// 2D sprite — the rounded rim graded from light at the top of the screen
-// through the colour to dark at the bottom, around a flat face of the plain
-// colour with a soft shine across its top. Faces turned from the eye are a
-// little darker, so that the hub reads as solid while it is open.
+// All three layers share the same face shader as the flat field.
 const TILE_VERTEX = /* glsl */ `
-  uniform vec3 screenUp;
   attribute vec3 aBase;
-  attribute vec3 aLight;
-  attribute vec3 aDark;
   attribute vec3 aLook;
   attribute vec2 aPips;
+  varying vec3 vFacing;
   varying vec3 vObjectNormal;
   varying vec3 vFaceNormal;
-  varying float vUp;
   varying vec3 vBase;
-  varying vec3 vLight;
-  varying vec3 vDark;
   varying vec3 vLook;
   varying vec3 vLocal;
-  varying vec2 vPips;
+  varying vec2 vPips; // palette slot and dark ink flag
   void main() {
     vBase = aBase;
-    vLight = aLight;
-    vDark = aDark;
     vLook = aLook;
     vLocal = position;
     vPips = aPips;
     mat4 model = modelMatrix * instanceMatrix;
     mat3 turn = mat3(model);
+    vFacing = normalize(vec3(turn[0].z, turn[1].z, turn[2].z));
     vObjectNormal = normal;
     // Which face of the cube this point belongs to, rim included.
     vec3 a = abs(normal);
     vec3 face = a.x >= a.y && a.x >= a.z ? vec3(sign(normal.x), 0.0, 0.0)
       : a.y >= a.z ? vec3(0.0, sign(normal.y), 0.0) : vec3(0.0, 0.0, sign(normal.z));
     vFaceNormal = normalize(turn * face);
-    // How far up the screen this point is from the cube's centre.
-    vUp = dot(turn * position, screenUp) / length(turn[0]);
     vec4 world = model * vec4(position, 1.0);
   #ifdef XRAY
     // Drawn as if nearer by most of a cell: a stick shows through what is
@@ -230,73 +216,41 @@ const TILE_VERTEX = /* glsl */ `
     gl_Position = projectionMatrix * viewMatrix * world;
   }`;
 const TILE_FRAGMENT = /* glsl */ `
+  varying vec3 vFacing;
   varying vec3 vObjectNormal;
   varying vec3 vFaceNormal;
-  varying float vUp;
   varying vec3 vBase;
-  varying vec3 vLight;
-  varying vec3 vDark;
   varying vec3 vLook; // brightness, white flash, opacity
   varying vec3 vLocal;
-  varying vec2 vPips; // how many, dark or white
+  varying vec2 vPips; // palette slot and dark ink flag
   uniform float uOpacity;
-  // How much of a pip covers a point of a face: the pips of a die of
-  // count 1 to 9, as blockLook.ts lays them out (face coordinates, y down).
-  float pip(vec2 uv, vec2 at, float r) {
-    return 1.0 - smoothstep(r - 0.012, r + 0.004, length(uv - at * 0.2));
-  }
-  float pipMask(vec2 uv, float count) {
-    float r = count > 6.5 ? 0.062 : (count < 1.5 ? 0.1 : 0.072);
-    float m = 0.0;
-    bool centre = count == 1.0 || count == 3.0 || count == 5.0 || count == 7.0 || count == 9.0;
-    if (centre) m = max(m, pip(uv, vec2(0.0, 0.0), r));
-    if (count >= 2.0) {
-      m = max(m, pip(uv, vec2(-1.0, -1.0), r));
-      m = max(m, pip(uv, vec2(1.0, 1.0), r));
-    }
-    if (count >= 4.0) {
-      m = max(m, pip(uv, vec2(1.0, -1.0), r));
-      m = max(m, pip(uv, vec2(-1.0, 1.0), r));
-    }
-    if (count >= 6.0) {
-      m = max(m, pip(uv, vec2(-1.0, 0.0), r));
-      m = max(m, pip(uv, vec2(1.0, 0.0), r));
-    }
-    if (count >= 8.0) {
-      m = max(m, pip(uv, vec2(0.0, -1.0), r));
-      m = max(m, pip(uv, vec2(0.0, 1.0), r));
-    }
-    return m;
-  }
+  uniform int uStyle;
+  ${blockGLSL}
   void main() {
-    vec3 n = normalize(vObjectNormal);
-    // 1 on the flat of a face, 0 on its rounded rim.
-    float flatness = max(max(abs(n.x), abs(n.y)), abs(n.z));
-    float onFace = smoothstep(0.985, 0.999, flatness);
-    // The rim: light at the top of the screen, the colour, dark at the bottom.
-    float y = clamp(0.5 - vUp, 0.0, 1.0);
-    vec3 rim = y < 0.3 ? mix(vLight, vBase, y / 0.3) : mix(vBase, vDark, (y - 0.3) / 0.7);
-    // The face: the plain colour, a shine across its top where it looks at the eye.
-    float toEye = max(vFaceNormal.z, 0.0);
-    float fy = clamp((0.37 - vUp) / 0.74, 0.0, 1.0);
-    vec3 face = mix(vBase, vec3(1.0), 0.34 * max(0.0, 1.0 - fy * 2.0) * toEye);
-    vec3 colour = mix(rim, face, onFace);
-    if (vPips.x > 0.5) {
-      // The face's own (u, v), y down on the face looking at the eye.
-      vec3 a = abs(n);
-      vec2 uv = a.x >= a.y && a.x >= a.z ? vec2(vLocal.z * -sign(n.x), -vLocal.y)
-        : a.y >= a.z ? vec2(vLocal.x, vLocal.z * sign(n.y))
-        : vec2(vLocal.x * sign(n.z), -vLocal.y);
-      vec3 ink = vPips.y > 0.5 ? vec3(0.016, 0.014, 0.022) : vec3(1.0);
-      colour = mix(colour, ink, pipMask(uv, vPips.x) * onFace);
-    }
-    colour *= clamp(0.72 + 0.28 * toEye + 0.12 * vFaceNormal.y, 0.0, 1.0) * vLook.x;
+    // At rest the camera looks straight down one local axis. Project
+    // across the entire rounded rim, including its side-facing triangles.
+    vec3 axis = abs(vFacing);
+    bool aligned = max(axis.x, max(axis.y,axis.z)) > .9999;
+    vec3 n = aligned ? vFacing : normalize(vObjectNormal);
+    vec3 a = abs(n);
+    vec2 uv = a.x >= a.y && a.x >= a.z ? vec2(vLocal.z * -sign(n.x), -vLocal.y)
+      : a.y >= a.z ? vec2(vLocal.x, vLocal.z * sign(n.y))
+      : vec2(vLocal.x * sign(n.z), -vLocal.y);
+    float toEye = aligned ? 1. : max(vFaceNormal.z, 0.);
+    vec3 base = sRGBTransferOETF(vec4(vBase, 1.)).rgb;
+    float aa = max(.001, max(length(dFdx(uv)),length(dFdy(uv))));
+    vec4 face = blockFace(uv,base,uStyle,int(vPips.x+.5),vPips.y,aa);
+    // Keep the bevel solid while looking around a cube. Straight on, cut
+    // the gemstone corners and the round candy silhouette out of the face.
+    if (aligned && face.a < .5) discard;
+    vec3 colour = mix(pow((face.rgb+.055)/1.055,vec3(2.4)),face.rgb/12.92,lessThanEqual(face.rgb,vec3(.04045)));
+    colour *= clamp(0.72 + 0.28 * toEye + (aligned ? 0. : 0.12 * vFaceNormal.y), 0.0, 1.0) * vLook.x;
     colour = mix(colour, vec3(1.0), vLook.y);
     gl_FragColor = vec4(colour, vLook.z * uOpacity);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
   }`;
-// Outlines and see-through cubes: the landing spot, the aiming lane, the
+// Outlines and see-through cubes: the aiming lane, the
 // sticks in front and behind.
 const CLEAR_VERTEX = /* glsl */ `
   attribute vec3 aColor;
@@ -366,7 +320,7 @@ export class CubeView {
   private readonly crossGroup = new THREE.Group();
   private readonly lineMaterials: LineMaterial[] = [];
   private readonly hubLines: LineSegments2[] = [];
-  private readonly labels: { sprite: THREE.Sprite; canvas: HTMLCanvasElement }[] = [];
+  private readonly labels: THREE.Sprite[] = [];
   private readonly solid: Layer<TileItem>;
   private readonly fading: Layer<TileItem>;
   private readonly clear: Layer<ClearItem>;
@@ -438,12 +392,11 @@ export class CubeView {
   private clock = 0;
   private readonly behindCache = { key: '', marks: [] as { at: THREE.Vector3; color: number }[] };
   private readonly linesCache = { key: '', cells: new Set<number>(), runs: 0 };
-  private labelsDrawn = false;
+  private readonly tileStyle = { value: styles.classic };
 
   private readonly matrix = new THREE.Matrix4();
   private readonly scaleVector = new THREE.Vector3();
   private readonly turnScratch = new THREE.Quaternion();
-  private readonly sharedUniforms = { screenUp: { value: new THREE.Vector3(0, 1, 0) } };
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -466,7 +419,7 @@ export class CubeView {
     this.buildCross();
     this.buildHub();
     const maxCubes = this.n * this.n * this.n + 64;
-    const tileAttributes = { aBase: 3, aLight: 3, aDark: 3, aLook: 3, aPips: 2 };
+    const tileAttributes = { aBase: 3, aLook: 3, aPips: 2 };
     this.solid = this.cubeLayer(this.tileMaterial('solid'), tileAttributes, 1, maxCubes, new RoundedBoxGeometry(1, 1, 1, 3, ROUND));
     // While the hub is open, a stick hidden behind blocks shows through them
     // faintly: drawn again only where something nearer covers it.
@@ -616,9 +569,8 @@ export class CubeView {
     }
     this.makeLines(hint, this.hintGroup, { opacity: 0.1, width: 0.8 });
     for (const s of SIDES) {
-      const canvas = document.createElement('canvas');
-      canvas.width = canvas.height = 128;
-      const texture = new THREE.CanvasTexture(canvas);
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"><text x="64" y="96" text-anchor="middle" fill="#eceff9" font-family="sans-serif" font-weight="900" font-style="italic" font-size="88">${s.label}</text></svg>`;
+      const texture = new THREE.TextureLoader().load('data:image/svg+xml,' + encodeURIComponent(svg));
       const material = new THREE.SpriteMaterial({ map: texture, depthTest: false, transparent: true });
       this.disposables.push(texture, material);
       const sprite = new THREE.Sprite(material);
@@ -626,27 +578,13 @@ export class CubeView {
       sprite.scale.set(1.15, 1.15, 1);
       sprite.renderOrder = 20;
       this.hubGroup.add(sprite);
-      this.labels.push({ sprite, canvas });
+      this.labels.push(sprite);
     }
-  }
-
-  private drawLabels(): void {
-    this.labels.forEach(({ sprite, canvas }, side) => {
-      const g = canvas.getContext('2d');
-      if (!g) return;
-      g.clearRect(0, 0, 128, 128);
-      g.font = '900 italic 88px "Exo 2", system-ui';
-      g.textAlign = 'center';
-      g.textBaseline = 'middle';
-      g.fillStyle = '#eceff9';
-      g.fillText(SIDES[side].label, 64, 68);
-      sprite.material.map!.needsUpdate = true;
-    });
   }
 
   private tileMaterial(kind: 'solid' | 'fading' | 'xray'): THREE.ShaderMaterial {
     const material = new THREE.ShaderMaterial({
-      uniforms: { screenUp: this.sharedUniforms.screenUp, uOpacity: kind === 'xray' ? this.xrayOpacity : { value: 1 } },
+      uniforms: { uStyle: this.tileStyle, uOpacity: kind === 'xray' ? this.xrayOpacity : { value: 1 } },
       transparent: kind !== 'solid',
       depthWrite: kind === 'solid',
       vertexShader: TILE_VERTEX,
@@ -687,12 +625,11 @@ export class CubeView {
     if (this.tonesRevision === paletteRevision()) return;
     this.tonesRevision = paletteRevision();
     const colour = (css: string) => new THREE.Color().setStyle(css, THREE.SRGBColorSpace);
-    const dice = currentSkin() === 'colourDice';
+    this.tileStyle.value = styles[currentSkin()];
     this.tones = paletteTones().map((t, slot) => ({
       base: colour(t.base),
       light: colour(t.light),
-      dark: colour(t.dark),
-      pips: dice ? slot + 1 : 0,
+      slot,
       darkPips: luminance(t.base) > 0.72 ? 1 : 0,
     }));
   }
@@ -760,13 +697,11 @@ export class CubeView {
         scaleVector.set(item.size, item.size, item.size);
         matrix.compose(layer === fading ? item.at : this.place(item), this.turnOf(item), scaleVector);
         layer.mesh.setMatrixAt(i, matrix);
-        const { base, light, dark } = item.tone;
+        const { base } = item.tone;
         const { buffers } = layer;
         buffers.aBase.setXYZ(i, base.r, base.g, base.b);
-        buffers.aLight.setXYZ(i, light.r, light.g, light.b);
-        buffers.aDark.setXYZ(i, dark.r, dark.g, dark.b);
         buffers.aLook.setXYZ(i, item.brightness, item.flash, item.alpha);
-        buffers.aPips.setXY(i, item.tone.pips, item.tone.darkPips);
+        buffers.aPips.setXY(i, item.tone.slot, item.tone.darkPips);
       });
     }
     for (const item of clear.items) {
@@ -1114,10 +1049,6 @@ export class CubeView {
    * game did, for the sounds and the readout. */
   frame(dt: number, play: boolean): CubeEvent[] {
     const { game, turn } = this;
-    if (!this.labelsDrawn && document.fonts.status === 'loaded') {
-      this.labelsDrawn = true;
-      this.drawLabels();
-    }
     this.refreshTones();
     if (play && !this.tilting) {
       this.clock += dt;
@@ -1188,7 +1119,7 @@ export class CubeView {
       line.material.opacity = edges;
     }
     for (const grid of this.cellGrids) grid.visible = this.look.grid;
-    this.labels.forEach(({ sprite }, side) => {
+    this.labels.forEach((sprite, side) => {
       sprite.visible = this.look.numbers;
       sprite.material.opacity = side === game.active ? 0.95 : 0.4;
     });
@@ -1473,8 +1404,7 @@ export class CubeView {
    * that the old one does not hang on and the new one does not jump in. */
   private ghostShown = 1;
 
-  /** Where the stick on top will land — the blocks themselves, see-through,
-   * with an outline, as the flat game shows it — and the lane down to it. */
+  /** Draw the same tiles as the stick, fading at the landing position. */
   private pushGhost(dt: number, piece: Stick | null, ghost: StickCell[] | null): void {
     this.ghostShown = this.tilting ? Math.max(0, this.ghostShown - dt / 0.12) : Math.min(1, this.ghostShown + dt / 0.3);
     if (!piece || !ghost || this.ghostShown < 0.01) return;
@@ -1482,8 +1412,7 @@ export class CubeView {
     if (ghost.every(({ p }, i) => p.every((v, j) => v === cells[i].p[j]))) return;
     const shown = this.ghostShown * this.ghostShown * (3 - 2 * this.ghostShown);
     for (const { p, color } of ghost) {
-      this.pushSolid(this.local(p), color, { alpha: 0.4 * shown });
-      this.pushClear(this.local(p), (this.tones[color] ?? this.tones[0]).light, shown, 0, 1);
+      this.pushSolid(this.local(p), color, { alpha: LANDING_OPACITY * shown });
     }
     if (this.look.lane) this.pushLanes(piece, ghost, shown);
   }

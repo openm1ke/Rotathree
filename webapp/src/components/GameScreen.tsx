@@ -175,6 +175,7 @@ export function GameScreen(props: Props) {
     leave: (_destination: () => void, _save = true) => {},
   });
 
+  const [failed, setFailed] = useState(false);
   const [size, setSize] = useState(0);
   const [hud, setHud] = useState<HudState>(EMPTY_HUD);
   const [callout, setCallout] = useState<Callout | null>(null);
@@ -217,12 +218,21 @@ export function GameScreen(props: Props) {
     exposeEngine();
     const fx = new Effects();
     fx.reset(engine.activeSide);
-    const renderer = new GameRenderer(canvas);
+    let renderer: GameRenderer;
+    try {
+      renderer = new GameRenderer(canvas);
+    } catch (error) {
+      console.error(error);
+      setFailed(true);
+      return;
+    }
     rendererRef.current = renderer;
     // Development only: lets a benchmark draw frames on demand.
     if (import.meta.env.DEV) Object.assign(window, { __rotathreeView: { renderer, fx } });
     /** Set when the picture has to be drawn even though nothing moved. */
     let dirty = true;
+    const redraw = () => { dirty = true; };
+    canvas.addEventListener('webglcontextrestored', redraw);
     /** The canvas bitmap is sized once a resize settles: while the field
      * keeps changing (the tutorial's lesson frame easing its height, a window
      * being dragged), the picture is only scaled, and no frame is dropped to
@@ -637,7 +647,11 @@ export function GameScreen(props: Props) {
         exposeEngine();
         engine.board.paintCenter(['. Y . . . . . . . .', 'B . . . . . . . . .', 'R R . . . . . . . .']);
         engine.incoming.put(0, makePiece([0, 1, 2]), { column: 2 });
-      } else if (lesson === 4) glassPending = true;
+      } else if (lesson === 4) {
+        // Start building before the new prompt can accept a turn. A lesson
+        // can advance between frames, while only one glass is still present.
+        glassPending = engine.addGlass() === null;
+      }
     };
 
     const refillTutorial = () => {
@@ -1051,6 +1065,8 @@ export function GameScreen(props: Props) {
       reportPerformance(sampler.flush(performance.now()));
       keyboard.releaseAll();
       pads.releaseAll();
+      canvas.removeEventListener('webglcontextrestored', redraw);
+      renderer.dispose();
       rendererRef.current = null;
     };
     // The session is fixed for the life of this component; the parent re-keys
@@ -1190,6 +1206,13 @@ export function GameScreen(props: Props) {
           />
         </div>
       )}
+
+      {failed && <Overlay>
+        <div className="dialog dialog--narrow">
+          <p className="dialog__note"><T>Для игры нужен WebGL 2. Проверьте аппаратное ускорение в браузере.</T></p>
+          <Button primary autoFocus onClick={props.onExit}><T>В меню</T></Button>
+        </div>
+      </Overlay>}
 
       {!tutorial && status === 'paused' && !blocked && (
         <Overlay label="Пауза" onDismiss={() => actions.current.togglePause()}>

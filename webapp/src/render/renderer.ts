@@ -6,9 +6,10 @@ import type { IncomingPiece } from '../game/incoming';
 import { isHorizontal, pieceDepth, pieceWidth, type BlockColor, type Piece } from '../game/piece';
 import { SIDES, type Side } from '../game/side';
 import type { Effects } from './effects';
-import { fieldViewport, nextPiecePreviewRect, textureSpans } from './viewport';
-import { BLOCK_HALF, paintBlock } from './blockLook';
-import { THEME, currentSkin, paletteRevision, paletteTones, rgba, tonesOf } from './theme';
+import { fieldViewport, nextPiecePreviewRect } from './viewport';
+import { LANDING_OPACITY } from './blockLook';
+import { Batch, Lines } from './batch';
+import { THEME, currentSkin, rgba, tonesOf } from './theme';
 
 const QUARTER = Math.PI / 2;
 
@@ -22,9 +23,6 @@ const QUARTER_SIN = [0, 1, 0, -1] as const;
  * recoil of a hard drop are not clipped at the edges. */
 const FIT = 0.965;
 
-/** Blur of the glow round the active glass and round a piece, in device
- * pixels. Canvas shadows are slow, so each glow is drawn once into an image
- * and that image is drawn every frame. */
 const WELL_BLUR = 18;
 const HALO_BLUR = 14;
 
@@ -40,61 +38,24 @@ const ICE = '240, 250, 255';
  * arm on top, then clockwise), the centre, or nothing. */
 export type ClickZone = Side | 'center' | null;
 
-/** A glow drawn once and reused. */
-interface Glow {
-  image: HTMLCanvasElement;
-  /** Device pixels between the edge of the image and the origin of its shape. */
-  pad: number;
-}
-
 type Landing = Effects['landings'][number];
 
-/** Draws the whole playfield on a 2D canvas: four glasses sharing the
- * central square, their falling pieces, settled blocks and every effect.
- *
- * Everything is laid out in cell units, in the world frame of the cross, and
- * turned as a whole by the view angle. The game model itself never rotates.
- *
- * Two things keep a frame cheap. A cell is a whole number of device pixels and
- * the centre of the cross sits on a pixel boundary, so a field at rest is
- * copied block by block with no resampling. And nothing uses a canvas shadow
- * while playing: the glows are images made once (see `Glow`). */
+/** WebGL field. All positions are in cells until Batch applies the camera.
+ * Countdown labels are DOM text, so they use the game's actual font. */
 export class GameRenderer {
-  private readonly ctx: CanvasRenderingContext2D;
+  private readonly ctx: Batch;
+  private readonly timers = new Map<Side, HTMLSpanElement>();
   private cssSize = 0;
   /** Side of the canvas in device pixels; always even. */
   private pixels = 0;
 
-  /** Device pixels per cell of the textures (see `textureSpans`): blocks at
-   * rest and moving, and the glows. Set when the layout changes. */
-  private textureLayout = '';
-  private restUnit = 1;
-  private motionUnit = 1;
-  private glowUnit = 1;
-  /** The blocks drawn this frame, from the sets of the sizes in use. */
-  private sprites: HTMLCanvasElement[] = [];
-  private readonly spriteSets = new Map<number, HTMLCanvasElement[]>();
-  private spriteRevision = -1;
-
-  private glowKey = '';
-  private well: Glow | null = null;
-  private warning: Glow | null = null;
-  private readonly halos = new Map<string, Glow>();
-
   private pathKey = '';
-  private armGrid!: Path2D;
-  private centreGrid!: Path2D;
-  private armOutline!: Path2D;
-  private wallOutline!: Path2D;
-  private previewOutline!: Path2D;
-  private previewGrid!: Path2D;
-  private beamFill: CanvasGradient | null = null;
-  private laneFill: CanvasGradient | null = null;
-
-  private fontSize = -1;
-  private fontCalm = '';
-  private fontUrgent = '';
-
+  private armGrid!: Lines;
+  private centreGrid!: Lines;
+  private armOutline!: Lines;
+  private wallOutline!: Lines;
+  private previewOutline!: Lines;
+  private previewGrid!: Lines;
   // Reused by the pass that has to know which cells are in motion.
   private readonly moving = new Set<number>();
   private readonly landing = new Map<number, Landing>();
@@ -131,7 +92,12 @@ export class GameRenderer {
   private fieldBackground = true;
 
   constructor(private readonly canvas: HTMLCanvasElement) {
-    this.ctx = canvas.getContext('2d')!;
+    this.ctx = new Batch(canvas);
+  }
+
+  dispose() {
+    this.ctx.dispose();
+    for (const label of this.timers.values()) label.remove();
   }
 
   /** Sets the square canvas to `cssSize` logical pixels, drawn at `dpr`
@@ -187,19 +153,6 @@ export class GameRenderer {
     this.reach = this.half + this.arm;
     this.grid = grid;
     this.px = scale / unit;
-    // Camera movement scales the existing textures. Only the layout and the
-    // canvas resolution determine how large to rasterize them.
-    const growing = state.phase === 'building' && !reduceMotion ? state.buildingSide : null;
-    const textureLayout = `${pixels}:${this.n}:${this.arm}:${this.visible.join(',')}:${growing}:${focusSingleGlass}:${showNextPiece}`;
-    if (textureLayout !== this.textureLayout) {
-      const spans = textureSpans(this.n, this.arm, this.visible, growing, focusSingleGlass, showNextPiece);
-      const unitOf = (span: number) => Math.max(1, Math.floor(pixels * FIT / span));
-      this.restUnit = unitOf(spans.rest);
-      this.motionUnit = unitOf(spans.motion);
-      this.glowUnit = unitOf(spans.glow);
-      this.textureLayout = textureLayout;
-    }
-    this.ensureGlows(scale);
     this.ensurePaths();
 
     // Where each glass's frame points on the screen. At rest that is a whole
@@ -221,19 +174,14 @@ export class GameRenderer {
     }
     this.dcos = atRest ? 1 : Math.cos(delta);
     this.dsin = atRest ? 0 : Math.sin(delta);
-    this.ensureSprites(atRest && growing === null ? this.restUnit : this.motionUnit);
-
     // Combo pulses stay inside the fitted camera and zoom about its center.
     this.s = Math.min(unit * (1 + fx.punch), pixels * 0.985 / viewport.span);
     const nudge = pixels / grid;
     this.tx = Math.round(pixels / 2 - viewport.cx * this.s) + (fx.kickX + fx.shakeX) * nudge;
     this.ty = Math.round(pixels / 2 - viewport.cy * this.s) + (fx.kickY + fx.shakeY) * nudge;
 
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.begin();
     this.based = false;
-    ctx.globalAlpha = 1;
-    ctx.clearRect(0, 0, pixels, pixels);
-
     this.drawField(engine.sides, 1 - 0.7 * fx.turnMotion, state);
     this.drawActiveGlass(fx);
     for (const side of SIDES) this.drawCrowdedWarning(engine, fx, side);
@@ -248,7 +196,8 @@ export class GameRenderer {
     this.drawDrop(state);
     if (showNextPiece) this.drawNextPieces(engine, nextPieceOpacity);
 
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.flush();
+    for (const label of this.timers.values()) label.hidden = true;
     for (const piece of state.incoming.values()) this.drawCountdown(engine, fx, piece, scale);
   }
 
@@ -264,7 +213,7 @@ export class GameRenderer {
       this.frame(side);
       const active = side === engine.activeSide;
       ctx.fillStyle = 'rgba(74, 113, 138, 0.16)';
-      ctx.fill(this.previewOutline);
+      ctx.fillRect(rect.x, rect.y, rect.width, rect.height, .18);
       ctx.lineWidth = this.px * 0.6;
       ctx.strokeStyle = 'rgba(120, 205, 255, 0.12)';
       ctx.stroke(this.previewGrid);
@@ -284,35 +233,14 @@ export class GameRenderer {
     const { s } = this;
     const c = this.cos[frame];
     const n = this.sin[frame];
-    this.ctx.setTransform(s * c, s * n, -s * n, s * c, this.tx, this.ty);
+    this.ctx.frame(s, c, n, this.tx, this.ty);
     this.based = false;
   }
 
   /** Draws in screen axes, cells as units: what plain blocks are copied in. */
   private base(): void {
-    this.ctx.setTransform(this.s, 0, 0, this.s, this.tx, this.ty);
+    this.ctx.frame(this.s, 1, 0, this.tx, this.ty);
     this.based = true;
-  }
-
-  // ------------------------------------------------------------- sprites
-
-  /** One pre-rendered block per colour, exactly a cell big, in the skin
-   * chosen (blockLook.ts). Kept for the sizes in use, at rest and moving, so
-   * that turning the cross only switches between them. */
-  private ensureSprites(size: number): void {
-    if (this.spriteRevision !== paletteRevision()) {
-      this.spriteRevision = paletteRevision();
-      this.spriteSets.clear();
-    }
-    let sprites = this.spriteSets.get(size);
-    if (sprites === undefined) {
-      for (const kept of this.spriteSets.keys()) {
-        if (kept !== this.restUnit && kept !== this.motionUnit) this.spriteSets.delete(kept);
-      }
-      sprites = makeSprites(size);
-      this.spriteSets.set(size, sprites);
-    }
-    this.sprites = sprites;
   }
 
   /** Draws one block centred at (`x`, `y`) of the frame of glass `frame`
@@ -336,111 +264,15 @@ export class GameRenderer {
     if (this.atRest && scaleX === 1 && scaleY === 1 && flash <= 0) {
       // The common case: a plain copy, on whole pixels when nothing shakes.
       if (!this.based) this.base();
-      ctx.drawImage(this.sprites[color], px - 0.5, py - 0.5, 1, 1);
+      ctx.block(px, py, 1, 1, tonesOf(color).base, currentSkin(), color);
       return;
     }
     // Stretching happens along the frame's axes, which on the screen are
     // swapped when the frame ends up a quarter turn from upright.
     const swapped = ((this.turnsQ + frame) & 1) === 1;
-    const sx = this.s * (swapped ? scaleY : scaleX);
-    const sy = this.s * (swapped ? scaleX : scaleY);
-    ctx.setTransform(
-      this.dcos * sx,
-      this.dsin * sx,
-      -this.dsin * sy,
-      this.dcos * sy,
-      this.tx + this.s * px,
-      this.ty + this.s * py,
-    );
-    ctx.drawImage(this.sprites[color], -0.5, -0.5, 1, 1);
-    if (flash > 0) {
-      ctx.globalAlpha = Math.min(1, flash);
-      ctx.fillStyle = '#ffffff';
-      roundedRect(ctx, -BLOCK_HALF, -BLOCK_HALF, BLOCK_HALF * 2, BLOCK_HALF * 2, 0.15);
-      ctx.fill();
-      ctx.globalAlpha = 1;
-    }
+    ctx.frame(this.s, this.dcos, this.dsin, this.tx + this.s * px, this.ty + this.s * py);
+    ctx.block(0, 0, swapped ? scaleY : scaleX, swapped ? scaleX : scaleY, tonesOf(color).base, currentSkin(), color, flash);
     this.based = false;
-  }
-
-  // --------------------------------------------------------------- glows
-
-  private ensureGlows(scale: number): void {
-    const { glowUnit: unit, n } = this;
-    const key = `${unit}:${scale}:${n}:${this.arm}`;
-    if (key === this.glowKey) return;
-    this.glowKey = key;
-    this.halos.clear();
-    const px = scale / unit;
-    const depth = this.arm + n;
-
-    // The active glass: one tall well — its arm and the central square —
-    // open at the top, with bright walls and a heavy floor.
-    this.well = makeGlow(n, depth, unit, WELL_BLUR, (g) => {
-      const fill = g.createLinearGradient(0, 0, 0, depth);
-      fill.addColorStop(0, rgba(THEME.accent, 0.13));
-      fill.addColorStop(1, rgba(THEME.accent, 0.035));
-      g.fillStyle = fill;
-      g.fillRect(0, 0, n, depth);
-
-      g.shadowColor = rgba(THEME.accent, 0.9);
-      g.shadowBlur = WELL_BLUR;
-      g.strokeStyle = rgba(ICE, 0.95);
-      g.lineJoin = 'round';
-      g.lineWidth = 2.2 * px;
-      g.beginPath();
-      g.moveTo(0, 0);
-      g.lineTo(0, depth);
-      g.lineTo(n, depth);
-      g.lineTo(n, 0);
-      g.stroke();
-      g.lineWidth = 4.5 * px;
-      g.beginPath();
-      g.moveTo(0, depth);
-      g.lineTo(n, depth);
-      g.stroke();
-    });
-
-    // The far end of a glass that is nearly full.
-    this.warning = makeGlow(n, 0, unit, HALO_BLUR, (g) => {
-      g.shadowColor = rgba(THEME.danger, 1);
-      g.shadowBlur = HALO_BLUR;
-      g.strokeStyle = rgba(THEME.danger, 1);
-      g.lineWidth = 3 * px;
-      g.beginPath();
-      g.moveTo(0, 0);
-      g.lineTo(n, 0);
-      g.stroke();
-    });
-  }
-
-  /** The halo round a piece `width` by `depth` cells, in colour `rgb`. */
-  private halo(width: number, depth: number, rgb: string): Glow {
-    const key = `${width}x${depth}:${rgb}`;
-    let halo = this.halos.get(key);
-    if (halo === undefined) {
-      const { glowUnit: unit } = this;
-      const px = this.pixels / this.cssSize / unit;
-      halo = makeGlow(width, depth, unit, HALO_BLUR, (g) => {
-        g.shadowColor = rgba(rgb, 0.9);
-        g.shadowBlur = HALO_BLUR;
-        g.strokeStyle = rgba(rgb, 0.95);
-        g.lineWidth = 1.8 * px;
-        roundedRect(g, -0.03, -0.03, width + 0.06, depth + 0.06, 0.2);
-        g.stroke();
-      });
-      this.halos.set(key, halo);
-    }
-    return halo;
-  }
-
-  /** Draws a glow with its shape's origin at (`x`, `y`) of the current frame. */
-  private glow(glow: Glow, x: number, y: number, alpha: number): void {
-    const { ctx, glowUnit: unit } = this;
-    const { image, pad } = glow;
-    ctx.globalAlpha = Math.min(1, alpha);
-    ctx.drawImage(image, x - pad / unit, y - pad / unit, image.width / unit, image.height / unit);
-    ctx.globalAlpha = 1;
   }
 
   // ------------------------------------------------------------- playfield
@@ -453,7 +285,7 @@ export class GameRenderer {
     const { n, arm, half, reach } = this;
     const p = nextPiecePreviewRect(n, arm), cut = 0.18;
     const right = p.x + p.width, bottom = p.y + p.height;
-    this.previewOutline = new Path2D();
+    this.previewOutline = new Lines();
     this.previewOutline.moveTo(p.x + cut, p.y);
     this.previewOutline.lineTo(right - cut, p.y);
     this.previewOutline.lineTo(right, p.y + cut);
@@ -462,8 +294,8 @@ export class GameRenderer {
     this.previewOutline.lineTo(p.x + cut, bottom);
     this.previewOutline.lineTo(p.x, bottom - cut);
     this.previewOutline.lineTo(p.x, p.y + cut);
-    this.previewOutline.closePath();
-    this.previewGrid = new Path2D();
+    this.previewOutline.lineTo(p.x + cut, p.y);
+    this.previewGrid = new Lines();
     for (let x = Math.ceil(p.x); x < right; x++) {
       this.previewGrid.moveTo(x, p.y + 0.05); this.previewGrid.lineTo(x, bottom - 0.05);
     }
@@ -471,7 +303,7 @@ export class GameRenderer {
       this.previewGrid.moveTo(p.x + 0.05, y); this.previewGrid.lineTo(right - 0.05, y);
     }
 
-    this.armGrid = new Path2D();
+    this.armGrid = new Lines();
     for (let i = 1; i < n; i++) {
       this.armGrid.moveTo(-half + i, -reach);
       this.armGrid.lineTo(-half + i, -half);
@@ -481,7 +313,7 @@ export class GameRenderer {
       this.armGrid.lineTo(half, -reach + j);
     }
 
-    this.centreGrid = new Path2D();
+    this.centreGrid = new Lines();
     for (let i = 1; i < n; i++) {
       this.centreGrid.moveTo(-half + i, -half);
       this.centreGrid.lineTo(-half + i, half);
@@ -489,13 +321,13 @@ export class GameRenderer {
       this.centreGrid.lineTo(half, -half + i);
     }
 
-    this.armOutline = new Path2D();
+    this.armOutline = new Lines();
     this.armOutline.moveTo(-half, -half);
     this.armOutline.lineTo(-half, -reach);
     this.armOutline.lineTo(half, -reach);
     this.armOutline.lineTo(half, -half);
 
-    this.wallOutline = new Path2D();
+    this.wallOutline = new Lines();
     this.wallOutline.moveTo(-half, -half);
     this.wallOutline.lineTo(half, -half);
   }
@@ -551,7 +383,7 @@ export class GameRenderer {
     // of the centre where there is none — and of the centre, brighter.
     ctx.strokeStyle = OUTLINE;
     ctx.lineWidth = 1.5 * px;
-    ctx.lineJoin = 'round';
+
     for (const side of SIDES) {
       this.frame(side);
       if (!sides.includes(side)) {
@@ -588,10 +420,9 @@ export class GameRenderer {
     if (this.reduceMotion || !this.fieldBackground) return;
     const { ctx, half, n, arm, reach, ambientTime: t } = this;
     const colours = ['#36a9ff', '#8f5bff', '#2ee6f0', '#ff9a2e'];
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(-half, -far, n, far - half);
-    ctx.clip();
+    ctx.clipRect(-half, -far, n, far - half);
+    const previousWidth = ctx.lineWidth;
+    const previousStroke = ctx.strokeStyle;
     ctx.lineWidth = this.px;
     ctx.strokeStyle = colours[side];
     ctx.globalAlpha = .10;
@@ -631,15 +462,15 @@ export class GameRenderer {
         for (let i = 0; i < 5; i++) {
           const fall = (t / 24 + i / 5) % 1;
           const edge = 1.1 + (i % 3) * .35;
-          ctx.save();
-          ctx.translate(Math.sin(i * 2.4 + t * .15) * n * .28, -reach + fall * arm);
-          ctx.rotate(t * .08 + i * .6);
-          ctx.strokeRect(-edge / 2, -edge / 2, edge, edge);
-          ctx.restore();
+          const x = Math.sin(i * 2.4 + t * .15) * n * .28;
+          ctx.strokeRect(x-edge/2, -reach + fall * arm - edge/2, edge, edge, 0, 0, t * .08 + i * .6);
         }
         break;
     }
-    ctx.restore();
+    ctx.endClip();
+    ctx.globalAlpha = 1;
+    ctx.lineWidth = previousWidth;
+    ctx.strokeStyle = previousStroke;
   }
 
   /** Bars of light over the popped lines, and the wash of a triple clear. */
@@ -660,13 +491,19 @@ export class GameRenderer {
 
   /** The glass being steered glows; the glow moves over as the cross turns. */
   private drawActiveGlass(fx: Effects): void {
-    const well = this.well;
-    if (well === null) return;
+    const { ctx, half, reach, n, px } = this;
     for (const side of SIDES) {
       const lit = fx.activeness[side];
       if (lit < 0.01) continue;
       this.frame(side);
-      this.glow(well, -this.half, -this.reach, lit);
+      ctx.globalAlpha = lit;
+      ctx.wash(-half, -reach, n, reach + half, rgba(THEME.accent, .13), .035);
+      ctx.strokeStyle = rgba(ICE, .95);
+      ctx.lineWidth = 2.2 * px;
+      for (const x of [-half, half]) ctx.line(x, -reach, x, half, WELL_BLUR);
+      ctx.lineWidth = 4.5 * px;
+      ctx.line(-half, half, half, half, WELL_BLUR);
+      ctx.globalAlpha = 1;
     }
   }
 
@@ -676,12 +513,10 @@ export class GameRenderer {
     const { ctx, n, arm, half, reach } = this;
     const pulse = engine.isGameOver ? 1 : 0.5 + 0.5 * Math.sin(fx.clock * 9);
     this.frame(side);
-    const wash = ctx.createLinearGradient(0, -reach, 0, -half);
-    wash.addColorStop(0, rgba(THEME.danger, 0.1 + 0.2 * pulse));
-    wash.addColorStop(1, rgba(THEME.danger, 0.02));
-    ctx.fillStyle = wash;
-    ctx.fillRect(-half, -reach, n, arm);
-    if (this.warning !== null) this.glow(this.warning, -half, -reach, 0.5 + 0.5 * pulse);
+    ctx.wash(-half, -reach, n, arm, rgba(THEME.danger, .1 + .2 * pulse), .02);
+    ctx.lineWidth = 3 * this.px;
+    ctx.strokeStyle = rgba(THEME.danger, .5 + .5 * pulse);
+    ctx.line(-half, -reach, half, -reach, HALO_BLUR);
   }
 
   /** The streak a hard drop leaves down its lane. */
@@ -693,34 +528,11 @@ export class GameRenderer {
     const top = -reach + beam.fromRow;
     const bottom = -reach + beam.toRow;
     if (bottom <= top) return;
-    this.beamFill ??= unitGradient(ctx, 0, 0.34);
-    this.fillStretched(this.beamFill, beam.side, left, top, beam.width, bottom - top, fade);
+    this.frame(beam.side);
+    ctx.wash(left, top, beam.width, bottom - top, rgba('255,255,255', 0), .34 * fade);
   }
 
-  /** Fills a rectangle of glass `frame` with a gradient made for a unit
-   * square, so that one gradient serves every size and never has to be made
-   * again. */
-  private fillStretched(
-    fill: CanvasGradient,
-    frame: number,
-    left: number,
-    top: number,
-    width: number,
-    height: number,
-    alpha: number,
-  ): void {
-    const { ctx } = this;
-    this.frame(frame);
-    ctx.transform(width, 0, 0, height, left, top);
-    ctx.globalAlpha = alpha;
-    ctx.fillStyle = fill;
-    ctx.fillRect(0, 0, 1, 1);
-    ctx.globalAlpha = 1;
-  }
-
-  /** Where a piece will land: the lane of the active one, and an outline of
-   * its resting place. Pieces nobody is steering only show theirs when they
-   * are about to lock. */
+  /** A translucent copy of the stick at rest, dimmer in inactive glasses. */
   private drawAim(engine: GameEngine, fx: Effects, piece: IncomingPiece): void {
     const rest = engine.restRow(piece.side);
     if (rest === null || rest === piece.row || engine.isGameOver) return;
@@ -728,7 +540,7 @@ export class GameRenderer {
     const urgent = (engine.secondsToLock(piece.side) ?? 99) < 6;
     const strength = Math.max(lit, urgent ? 0.4 : 0.16);
 
-    const { ctx, half, reach, px } = this;
+    const { ctx, half, reach } = this;
     const stick = piece.piece;
     const left = -half + piece.column;
     const width = pieceWidth(stick);
@@ -736,29 +548,11 @@ export class GameRenderer {
     const bottom = -reach + rest;
 
     if (lit > 0.05 && bottom > top) {
-      this.laneFill ??= unitGradient(ctx, 0.02, 0.085);
-      this.fillStretched(this.laneFill, piece.side, left, top, width, bottom - top, lit);
+      this.frame(piece.side);
+      ctx.wash(left, top, width, bottom - top, rgba('255,255,255', .02 * lit), .085 * lit);
     }
-    const count = stick.colors.length;
-    const lying = isHorizontal(stick);
-    // The blocks themselves, see-through, where they will lie: their colour
-    // or pips tell what lands, then an outline round each.
-    ctx.globalAlpha = 0.4 * strength;
-    for (let i = 0; i < count; i++) {
-      const along = stick.orientation >= 2 ? count - 1 - i : i;
-      this.block(stick.colors[i], left + (lying ? along : 0) + 0.5, bottom + (lying ? 0 : along) + 0.5, piece.side);
-    }
-    this.frame(piece.side);
-    ctx.lineWidth = 1.6 * px;
-    ctx.globalAlpha = 0.9 * strength;
-    for (let i = 0; i < count; i++) {
-      // The outline is the same whichever end the first colour is at, but
-      // each square keeps its own colour.
-      const along = stick.orientation >= 2 ? count - 1 - i : i;
-      roundedRect(ctx, left + (lying ? along : 0) + 0.07, bottom + (lying ? 0 : along) + 0.07, 0.86, 0.86, 0.14);
-      ctx.strokeStyle = tonesOf(stick.colors[i]).base;
-      ctx.stroke();
-    }
+    ctx.globalAlpha = LANDING_OPACITY * strength;
+    this.stick(stick, left, bottom, piece.side);
     ctx.globalAlpha = 1;
   }
 
@@ -880,12 +674,11 @@ export class GameRenderer {
       if (ring.age < 0) continue;
       const t = ring.age / ring.life;
       const eased = 1 - (1 - t) * (1 - t);
-      ctx.beginPath();
-      ctx.arc(ring.x, ring.y, 0.3 + ring.reach * eased, 0, Math.PI * 2);
+      const radius = .3 + ring.reach * eased;
       ctx.globalAlpha = 0.75 * (1 - t);
       ctx.strokeStyle = ring.color;
       ctx.lineWidth = Math.max(px, 0.16 * (1 - t));
-      ctx.stroke();
+      ctx.strokeRect(ring.x-radius, ring.y-radius, radius*2, radius*2, radius);
     }
     ctx.globalAlpha = 1;
   }
@@ -922,9 +715,13 @@ export class GameRenderer {
     if (strength > 0.02) {
       const warn = urgent && lit < 0.5;
       const pulse = warn ? 0.6 + 0.4 * Math.sin(fx.clock * 10) : 1;
-      const halo = this.halo(pieceWidth(stick), pieceDepth(stick), warn ? urgencyColor(secondsLeft) : ICE);
       this.frame(side);
-      this.glow(halo, left, top, strength * pulse);
+      this.ctx.lineWidth = 1.8 * this.px;
+      this.ctx.strokeStyle = rgba(warn ? urgencyColor(secondsLeft) : ICE, .95 * strength * pulse);
+      const lying = isHorizontal(stick);
+      for (let i = 0; i < stick.colors.length; i++) {
+        this.ctx.outline(left + (lying ? i : 0) + .5, top + (lying ? 0 : i) + .5, currentSkin(), HALO_BLUR);
+      }
     }
 
     this.stick(stick, left, top, side);
@@ -985,18 +782,20 @@ export class GameRenderer {
     const y = this.ty + (localX * n + localY * c) * this.s;
 
     const size = Math.max(10, (this.cssSize / this.grid) * 0.72) * scale;
-    if (size !== this.fontSize) {
-      this.fontSize = size;
-      this.fontCalm = `600 ${size}px "Exo 2", system-ui, sans-serif`;
-      this.fontUrgent = `800 ${size}px "Exo 2", system-ui, sans-serif`;
+    let label = this.timers.get(piece.side);
+    if (!label) {
+      label = document.createElement('span');
+      label.style.cssText = 'position:absolute;transform:translate(-50%,-50%);pointer-events:none;white-space:nowrap';
+      this.canvas.after(label);
+      this.timers.set(piece.side, label);
     }
-    const { ctx } = this;
-    const urgent = secondsLeft < 3;
-    ctx.font = urgent ? this.fontUrgent : this.fontCalm;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillStyle = !urgent ? CALM_TEXT : secondsLeft < 1.5 ? DANGER_TEXT : WARNING_TEXT;
-    ctx.fillText(secondsLeft < 10 ? secondsLeft.toFixed(1) : String(Math.round(secondsLeft)), x, y);
+    label.hidden = false;
+    label.style.left = (100 * x / this.pixels) + '%';
+    label.style.top = (100 * y / this.pixels) + '%';
+    label.style.font = (secondsLeft < 3 ? '800 ' : '600 ') + (size / scale) + 'px "Exo 2", system-ui';
+    label.style.color = secondsLeft >= 3 ? CALM_TEXT : secondsLeft < 1.5 ? DANGER_TEXT : WARNING_TEXT;
+    const text = secondsLeft < 10 ? secondsLeft.toFixed(1) : String(Math.round(secondsLeft));
+    if (label.textContent !== text) label.textContent = text;
   }
 }
 
@@ -1004,66 +803,5 @@ const CALM_TEXT = rgba(THEME.text, 0.42);
 const WARNING_TEXT = rgba(THEME.warning, 1);
 const DANGER_TEXT = rgba(THEME.danger, 1);
 
-/** White, from `top` to `bottom` opacity down a unit square. */
-function unitGradient(ctx: CanvasRenderingContext2D, top: number, bottom: number): CanvasGradient {
-  const gradient = ctx.createLinearGradient(0, 0, 0, 1);
-  gradient.addColorStop(0, `rgba(255, 255, 255, ${top})`);
-  gradient.addColorStop(1, `rgba(255, 255, 255, ${bottom})`);
-  return gradient;
-}
-
 const urgencyColor = (secondsLeft: number): string =>
   secondsLeft < 1.5 ? THEME.danger : THEME.warning;
-
-/** Draws a glowing shape once, into an image with room for its glow. `draw`
- * works in cells, with the origin of the shape at (0, 0); the shape is
- * `width` by `height` cells. */
-function makeGlow(
-  width: number,
-  height: number,
-  unit: number,
-  blur: number,
-  draw: (g: CanvasRenderingContext2D) => void,
-): Glow {
-  const pad = blur * 2 + 12;
-  const image = document.createElement('canvas');
-  image.width = Math.ceil(width * unit) + pad * 2;
-  image.height = Math.ceil(height * unit) + pad * 2;
-  const g = image.getContext('2d')!;
-  g.translate(pad, pad);
-  g.scale(unit, unit);
-  draw(g);
-  return { image, pad };
-}
-
-function roundedRect(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  width: number,
-  height: number,
-  radius: number,
-): void {
-  const r = Math.min(radius, width / 2, height / 2);
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + width, y, x + width, y + height, r);
-  ctx.arcTo(x + width, y + height, x, y + height, r);
-  ctx.arcTo(x, y + height, x, y, r);
-  ctx.arcTo(x, y, x + width, y, r);
-  ctx.closePath();
-}
-
-/** One block per colour of the palette, `size` pixels square. */
-function makeSprites(size: number): HTMLCanvasElement[] {
-  const skin = currentSkin();
-  return paletteTones().map((tones, slot) => {
-    const sprite = document.createElement('canvas');
-    sprite.width = sprite.height = Math.max(4, size);
-    const g = sprite.getContext('2d')!;
-    const s = sprite.width;
-    g.setTransform(s, 0, 0, s, s / 2, s / 2);
-    paintBlock(g, tones, skin, slot);
-    return sprite;
-  });
-}

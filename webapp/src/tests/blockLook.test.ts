@@ -3,9 +3,9 @@ import { luminance, markColour, pipsOf } from '../render/blockLook';
 import { BLOCK_SKINS, blockSkin, toneOf } from '../render/theme';
 
 describe('block skins', () => {
-  it('three skins, and one no longer offered is read as the classic', () => {
-    expect(BLOCK_SKINS.map((skin) => skin.id)).toEqual(['classic', 'retro', 'colourDice']);
-    expect(blockSkin('retro')).toBe('retro');
+  it('six skins, and one no longer offered is read as the classic', () => {
+    expect(BLOCK_SKINS.map((skin) => skin.id)).toEqual(['classic', 'retro', 'colourDice', 'soft', 'candy', 'gem']);
+    for (const { id } of BLOCK_SKINS) expect(blockSkin(id)).toBe(id);
     for (const gone of ['dice', 'neon', 'gems', 'symbols', 42, null]) expect(blockSkin(gone)).toBe('classic');
   });
 
